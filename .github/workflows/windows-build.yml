@@ -18,6 +18,8 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      DRIVE_CLIENT_JSON: ${{ secrets.GOOGLE_DRIVE_CLIENT_JSON }}
     steps:
       - uses: actions/checkout@v4
 
@@ -43,10 +45,8 @@ jobs:
             || cargo install trunk tauri-cli --locked
 
       - name: Configure Google Drive OAuth client
-        if: ${{ secrets.GOOGLE_DRIVE_CLIENT_JSON != '' }}
+        if: ${{ env.DRIVE_CLIENT_JSON != '' }}
         shell: bash
-        env:
-          DRIVE_CLIENT_JSON: ${{ secrets.GOOGLE_DRIVE_CLIENT_JSON }}
         run: |
           printf '%s' "$DRIVE_CLIENT_JSON" > "$RUNNER_TEMP/google-drive-client.json"
           echo "COSMIC_GOOGLE_OAUTH_CLIENT_JSON=$RUNNER_TEMP/google-drive-client.json" >> "$GITHUB_ENV"
