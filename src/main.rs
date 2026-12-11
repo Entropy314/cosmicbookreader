@@ -8,6 +8,8 @@ mod hooks;
 mod invoke;
 #[cfg(any(target_arch = "wasm32", test))]
 mod state;
+#[cfg(target_arch = "wasm32")]
+mod theme;
 #[cfg(any(target_arch = "wasm32", test))]
 mod types;
 #[cfg(any(target_arch = "wasm32", test))]

@@ -1,4 +1,5 @@
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 use leptos::task::spawn_local;
 
 use crate::invoke;
@@ -63,7 +64,16 @@ pub fn LibraryView() -> impl IntoView {
                     .collect()
             });
             ctx.selected_comics.set(ids);
+        } else if e.key() == "/" && !e.ctrl_key() && !e.meta_key() && !e.alt_key() {
+            if let Some(input) = document().query_selector(".search-input").ok().flatten()
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                e.prevent_default();
+                let _ = input.focus();
+            }
         } else if e.key() == "Escape" {
+            ctx.drive_panel_open.set(false);
+            ctx.settings_open.set(false);
             ctx.selected_comics.update(|s| s.clear());
         }
     });
@@ -125,7 +135,14 @@ pub fn LibraryView() -> impl IntoView {
     view! {
         <div class="library-view">
             <LibraryToolbar on_open=open_folder on_add_files=add_files />
-            {move || ctx.drive_panel_open.get().then(|| view! { <super::drive_panel::DrivePanel /> })}
+            {move || ctx.settings_open.get().then(|| view! {
+                <div class="drive-backdrop" on:click=move |_| ctx.settings_open.set(false)></div>
+                <super::settings_panel::SettingsPanel />
+            })}
+            {move || ctx.drive_panel_open.get().then(|| view! {
+                <div class="drive-backdrop" on:click=move |_| ctx.drive_panel_open.set(false)></div>
+                <super::drive_panel::DrivePanel />
+            })}
 
             // Error banner
             {move || ctx.error_message.get().map(|msg| view! {
@@ -145,25 +162,19 @@ pub fn LibraryView() -> impl IntoView {
 
             <Show when=move || ctx.selected_series.get().is_none() && ctx.search_query.get().is_empty()
                 && ctx.availability.get() == Availability::All>
-                {move || resume.get().map(|book| view! {
-                    <a class="continue-reading" href=format!("/read/{}", book.id)>
-                        <span class="continue-symbol" aria-hidden="true">"↗"</span>
-                        <span><strong>{if book.reading.status == ReadingStatus::Reading { "Continue reading" } else { "Read next unread" }}</strong><span>{book.title}</span></span>
-                        <span class="continue-action">{if book.reading.status == ReadingStatus::Reading { "Resume →" } else { "Read →" }}</span>
-                    </a>
-                })}
+                {move || resume.get().map(|book| view! { <ResumeBanner book /> })}
             </Show>
 
             // Library content
             {move || {
                 if library_empty() && !is_loading() {
-                    view! { <EmptyState on_open=open_folder /> }.into_any()
+                    view! { <EmptyState on_import=add_files /> }.into_any()
                 } else if ctx.view_mode.get() == ViewMode::Shelves {
                     view! { <ShelvesView /> }.into_any()
                 } else {
                     view! {
                         <section class="all-books-view">
-                            <div class="title-library-header"><p class="eyebrow">"YOUR LIBRARY"</p><h1>"All books"</h1>
+                            <div class="title-library-header"><h1>"All books"</h1>
                                 <p>{move || format!("Showing {} of {} books", visible_books.with(Vec::len), ctx.library.with(Vec::len))}</p>
                             </div>
                             <BookList comics=visible_books />
@@ -172,5 +183,50 @@ pub fn LibraryView() -> impl IntoView {
                 }
             }}
         </div>
+    }
+}
+
+#[component]
+fn ResumeBanner(book: crate::types::ComicBook) -> impl IntoView {
+    let ctx = use_context::<AppContext>().unwrap();
+    let reading = book.reading.status == ReadingStatus::Reading;
+    let id = book.id.clone();
+    if !ctx.cover_cache.with_untracked(|c| c.contains_key(&id)) {
+        let load = id.clone();
+        spawn_local(async move {
+            if let Ok(Some(uri)) = invoke::get_cover(&load).await {
+                ctx.cover_cache.update(|c| { c.insert(load, uri); });
+            }
+        });
+    }
+    let cover = {
+        let id = id.clone();
+        move || ctx.cover_cache.with(|c| c.get(&id).cloned())
+    };
+    // Page progress only when it is real: a started book with a known length.
+    let page = match (reading, book.reading.last_page, book.page_count) {
+        (true, Some(last), Some(total)) if total > 0 => Some(((last + 1).min(total), total)),
+        _ => None,
+    };
+    let hue = book.series.bytes().fold(0u32, |n, b| n.wrapping_mul(31).wrapping_add(b as u32)) % 360;
+    let initial: String = book.series.chars().next().into_iter().flat_map(char::to_uppercase).collect();
+    view! {
+        <a class="continue-reading" href=format!("/read/{}", book.id)>
+            <span class="continue-cover" style=format!("--cover-hue: {hue}")>
+                {move || match cover() {
+                    Some(uri) => view! { <img class="cover-img" src=uri alt="" /> }.into_any(),
+                    None => view! { <span class="series-initials" aria-hidden="true">{initial.clone()}</span> }.into_any(),
+                }}
+            </span>
+            <span class="continue-info">
+                <small>{if reading { "Continue reading" } else { "Read next unread" }}</small>
+                <strong>{book.title}</strong>
+                {page.map(|(n, total)| view! {
+                    <span class="continue-page">{format!("Page {n} of {total}")}</span>
+                    <progress class="series-reading-progress" aria-label="Page progress" max=total value=n></progress>
+                })}
+            </span>
+            <span class="continue-action btn-primary">{if reading { "Resume" } else { "Read" }}</span>
+        </a>
     }
 }

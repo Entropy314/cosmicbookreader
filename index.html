@@ -2,6 +2,17 @@
 <html>
   <head>
     <meta charset="utf-8" />
+    <meta name="theme-color" content="#151c25" />
+    <script>
+      // Paint the saved theme before first render so there is no flash.
+      (function () {
+        var t = null;
+        try { t = localStorage.getItem("theme"); } catch (e) {}
+        var light = window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches;
+        if (t !== "dark" && t !== "light" && t !== "sepia" && t !== "amoled") t = light ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", t);
+      })();
+    </script>
     <title>Cosmic Book Reader</title>
     <link data-trunk rel="css" href="styles.css" />
     <link data-trunk rel="rust" data-wasm-opt="z" />

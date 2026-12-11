@@ -13,9 +13,9 @@ pub fn ComicCard(comic: ComicBook) -> impl IntoView {
     let cloud = comic.id.starts_with("drive-") && !comic.downloaded;
     let available = comic.downloaded || cloud;
     let availability = if comic.downloaded {
-        "Available offline"
+        "On this device"
     } else if cloud {
-        "On Google Drive"
+        "In Drive"
     } else {
         "File unavailable"
     };

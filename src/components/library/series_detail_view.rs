@@ -40,14 +40,13 @@ pub fn SeriesDetailView(series: String) -> impl IntoView {
                 <button class="text-button" on:click=on_back>"← All titles"</button>
                 <div class="series-title-row">
                     <div>
-                        <p class="eyebrow">"YOUR COLLECTION"</p>
                         <h1 class="series-detail-title">{series.get_value()}</h1>
                         <p class="collection-description">{move || {
                             let total = all_books.with(Vec::len);
                             let offline = all_books.with(|books| books.iter().filter(|c| c.downloaded).count());
                             let shown = visible.with(Vec::len);
-                            if shown != total { format!("Showing {shown} of {total} books · {offline} available offline") }
-                            else { format!("{total} books · {offline} available offline") }
+                            if shown != total { format!("Showing {shown} of {total} books · {offline} on this device") }
+                            else { format!("{total} books · {offline} on this device") }
                         }}</p>
                     </div>
                     <div class="series-reading-actions">

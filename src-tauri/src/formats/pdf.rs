@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -9,7 +10,14 @@ use super::ComicArchive;
 pub struct PdfArchive {
     path: PathBuf,
     count: u32,
+    /// Recently rendered pages, newest last. JPEG encoding dominates a page
+    /// turn (~0.4s, measured), so turning back or re-requesting a prefetched
+    /// page must not redo it. Reopening the document is ~0.1ms, so that is not cached.
+    recent: VecDeque<(u32, Vec<u8>)>,
 }
+
+/// How many rendered pages to keep (about 3MB each for scanned comics).
+const RECENT_PAGES: usize = 6;
 
 impl PdfArchive {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -18,12 +26,15 @@ impl PdfArchive {
             .load_pdf_from_file(path, None)
             .map_err(|e| anyhow::anyhow!("Failed to open PDF: {}", e))?;
         let count = doc.pages().len() as u32;
-        Ok(PdfArchive { path: path.to_path_buf(), count })
+        Ok(PdfArchive { path: path.to_path_buf(), count, recent: VecDeque::new() })
     }
 }
 
 /// Width to render a page for reading. Covers use far less - see below.
 const READ_WIDTH: Pixels = 1400;
+
+/// Page JPEG quality: visually clean for comics, much smaller than the default.
+const JPEG_QUALITY: u8 = 75;
 
 /// Covers are downscaled to a 200px thumbnail, so rendering a full-size page
 /// for one wastes roughly 50x the pixels. 400 leaves headroom for a 2x display.
@@ -50,10 +61,12 @@ impl PdfArchive {
         let bitmap = page
             .render_with_config(&config)
             .map_err(|e| anyhow::anyhow!("Render failed: {}", e))?;
-        let img = bitmap.as_image();
+        // RGB (pages have no transparency) at quality 75.
+        let rgb = bitmap.as_image().to_rgb8();
 
         let mut jpeg_bytes = Vec::new();
-        img.write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+        image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut jpeg_bytes), JPEG_QUALITY)
+            .encode_image(&rgb)
             .map_err(|e| anyhow::anyhow!("JPEG encode failed: {}", e))?;
         Ok(jpeg_bytes)
     }
@@ -65,7 +78,15 @@ impl ComicArchive for PdfArchive {
     }
 
     fn get_page_bytes(&mut self, index: u32) -> anyhow::Result<Vec<u8>> {
-        self.render(index, READ_WIDTH)
+        if let Some((_, bytes)) = self.recent.iter().find(|(i, _)| *i == index) {
+            return Ok(bytes.clone());
+        }
+        let bytes = self.render(index, READ_WIDTH)?;
+        if self.recent.len() == RECENT_PAGES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((index, bytes.clone()));
+        Ok(bytes)
     }
 
     fn get_cover_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
@@ -124,13 +145,20 @@ fn pdfium() -> anyhow::Result<&'static Pdfium> {
 
 /// Look for libpdfium shipped with the app before falling back to the system.
 ///
-/// Covers `cargo tauri dev` (next to the debug binary) and a bundled release
-/// (macOS puts resources in `../Resources`, other platforms alongside).
+/// Covers `cargo tauri dev` (next to the debug binary), a bundled release
+/// (macOS puts resources in `../Resources`, other platforms alongside), and iOS
+/// (Xcode embeds the selected PDFium XCFramework slice into `Frameworks/`).
 fn bind_bundled() -> Option<Box<dyn PdfiumLibraryBindings>> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     // `..` also covers test binaries, which run from target/debug/deps.
-    [dir.to_path_buf(), dir.join("lib"), dir.join("../Resources"), dir.join("..")]
+    [
+        dir.join("Frameworks"),
+        dir.to_path_buf(),
+        dir.join("lib"),
+        dir.join("../Resources"),
+        dir.join(".."),
+    ]
         .into_iter()
         .find_map(|candidate| {
             Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(&candidate)).ok()
@@ -206,5 +234,34 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn revisited_pages_come_from_the_cache() {
+        let dir = std::env::temp_dir().join("kbr-pdf-cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("one.pdf");
+        std::fs::write(&p, minimal_pdf()).unwrap();
+        let mut archive = PdfArchive::open(&p).expect("open pdf");
+        let first = archive.get_page_bytes(0).expect("render");
+        assert_eq!(archive.recent.len(), 1);
+        assert_eq!(archive.get_page_bytes(0).unwrap(), first);
+        assert_eq!(archive.recent.len(), 1, "second read must not add an entry");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Manual timing: PDF_BENCH=/path/to.pdf cargo test -p cosmicbookreader bench_pdf -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_pdf() {
+        let path = std::env::var("PDF_BENCH").expect("set PDF_BENCH");
+        let t = std::time::Instant::now();
+        let mut a = open_archive(Path::new(&path)).unwrap();
+        println!("open: {:?} ({} pages)", t.elapsed(), a.page_count().unwrap());
+        for i in [0u32, 1, 2, 3, 4] {
+            let t = std::time::Instant::now();
+            let bytes = a.get_page_bytes(i).unwrap();
+            println!("page {i}: {:?} ({} KB)", t.elapsed(), bytes.len() / 1024);
+        }
     }
 }

@@ -10,6 +10,63 @@ pub enum ViewMode {
     Shelves,
 }
 
+/// Colour theme preference. `System` follows the OS light/dark setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThemePref {
+    #[default]
+    System,
+    Dark,
+    Light,
+    Sepia,
+    Amoled,
+}
+
+impl ThemePref {
+    pub const ALL: [ThemePref; 5] = [Self::System, Self::Dark, Self::Light, Self::Sepia, Self::Amoled];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Sepia => "sepia",
+            Self::Amoled => "amoled",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Match system",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Sepia => "Sepia",
+            Self::Amoled => "AMOLED black",
+        }
+    }
+
+    /// Unknown or missing values fall back to following the system.
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|t| t.key() == key).unwrap_or_default()
+    }
+
+    /// The concrete theme to paint: System resolves to light or dark.
+    pub fn resolve(self, system_prefers_light: bool) -> &'static str {
+        match self {
+            Self::System if system_prefers_light => "light",
+            Self::System => "dark",
+            other => other.key(),
+        }
+    }
+}
+
+/// Order of title cards on the shelf.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShelfSort {
+    #[default]
+    Title,
+    Recent,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Availability {
     #[default]
@@ -60,6 +117,9 @@ pub struct AppContext {
     pub is_loading_library: RwSignal<bool>,
     pub error_message: RwSignal<Option<String>>,
     pub view_mode: RwSignal<ViewMode>,
+    pub shelf_sort: RwSignal<ShelfSort>,
+    pub theme: RwSignal<ThemePref>,
+    pub settings_open: RwSignal<bool>,
     pub selected_series: RwSignal<Option<String>>,
     pub context_menu: RwSignal<Option<ContextMenuState>>,
     pub search_query: RwSignal<String>,
@@ -80,6 +140,9 @@ impl AppContext {
             is_loading_library: RwSignal::new(false),
             error_message: RwSignal::new(None),
             view_mode: RwSignal::new(ViewMode::Shelves),
+            shelf_sort: RwSignal::new(ShelfSort::default()),
+            theme: RwSignal::new(load_setting("theme").map(|k| ThemePref::from_key(&k)).unwrap_or_default()),
+            settings_open: RwSignal::new(false),
             selected_series: RwSignal::new(None),
             context_menu: RwSignal::new(None),
             search_query: RwSignal::new(String::new()),
@@ -214,5 +277,22 @@ mod tests {
             "Batman",
             Availability::Offline
         ));
+    }
+
+    #[test]
+    fn theme_keys_round_trip_and_unknown_falls_back_to_system() {
+        for t in ThemePref::ALL {
+            assert_eq!(ThemePref::from_key(t.key()), t);
+        }
+        assert_eq!(ThemePref::from_key("neon"), ThemePref::System);
+        assert_eq!(ThemePref::from_key(""), ThemePref::System);
+    }
+
+    #[test]
+    fn system_theme_follows_the_os_and_explicit_themes_ignore_it() {
+        assert_eq!(ThemePref::System.resolve(true), "light");
+        assert_eq!(ThemePref::System.resolve(false), "dark");
+        assert_eq!(ThemePref::Sepia.resolve(false), "sepia");
+        assert_eq!(ThemePref::Amoled.resolve(true), "amoled");
     }
 }

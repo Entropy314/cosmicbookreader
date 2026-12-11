@@ -5,7 +5,7 @@ use leptos::task::spawn_local;
 
 use crate::invoke;
 use crate::reading::SeriesProgress;
-use crate::state::{matches_search, AppContext, Availability, ContextMenuState, ContextMenuTarget};
+use crate::state::{matches_search, AppContext, Availability, ContextMenuState, ContextMenuTarget, ShelfSort};
 use crate::types::ComicBook;
 
 use super::series_detail_view::SeriesDetailView;
@@ -33,6 +33,13 @@ fn group_series(
         .collect()
 }
 
+/// Stable sort: "Recent" puts the most recently read title first; unread titles keep title order.
+fn sort_series(groups: &mut [(String, Vec<ComicBook>)], sort: ShelfSort) {
+    if sort == ShelfSort::Recent {
+        groups.sort_by_key(|(_, books)| std::cmp::Reverse(books.iter().map(|b| b.reading.updated_at).max()));
+    }
+}
+
 /// Always-mounted Shelves component. Switches between the series-card grid
 /// and the detail view internally so Leptos never has to reconcile two
 /// different top-level branches when navigating between series.
@@ -53,19 +60,22 @@ pub fn ShelvesView() -> impl IntoView {
             // ── Series grid ────────────────────────────────────────────
             None => {
                 let series_list = Memo::new(move |_| {
-                    ctx.library.with(|lib| group_series(lib, &ctx.search_query.get(), ctx.availability.get()))
+                    ctx.library.with(|lib| {
+                        let mut groups = group_series(lib, &ctx.search_query.get(), ctx.availability.get());
+                        sort_series(&mut groups, ctx.shelf_sort.get());
+                        groups
+                    })
                 });
 
                 view! {
                     <div class="title-library">
                     <div class="title-library-header">
-                        <p class="eyebrow">"YOUR LIBRARY"</p><h1>"Find your next read"</h1>
+                        <h1>"Library"</h1>
                         <p>{move || series_list.with(|groups| {
                             let titles = groups.len();
                             let books: usize = groups.iter().map(|(_, books)| books.len()).sum();
                             format!("{titles} {} · {books} {}", if titles == 1 { "title" } else { "titles" }, if books == 1 { "book" } else { "books" })
                         })}</p>
-                        <p>"Choose a title to explore its chapters, volumes, and issues."</p>
                     </div>
                     <Show when=move || series_list.with(Vec::is_empty)>
                         <super::empty_state::NoResults />
@@ -86,6 +96,19 @@ pub fn ShelvesView() -> impl IntoView {
     }
 }
 
+/// One wording for every title: where its books are, without guessing.
+fn availability_label(comics: &[ComicBook]) -> String {
+    let local = comics.iter().filter(|c| c.downloaded).count();
+    let cloud = comics.iter().filter(|c| !c.downloaded && c.id.starts_with("drive-")).count();
+    match (local, cloud) {
+        (l, 0) if l == comics.len() => "On this device".into(),
+        (0, c) if c == comics.len() => "In Drive".into(),
+        (l, 0) => format!("{l} on this device"),
+        (0, c) => format!("{c} in Drive"),
+        (l, c) => format!("{l} on this device · {c} in Drive"),
+    }
+}
+
 #[component]
 fn SeriesCard(series: String, comics: Vec<ComicBook>) -> impl IntoView {
     let ctx = use_context::<AppContext>().unwrap();
@@ -97,13 +120,7 @@ fn SeriesCard(series: String, comics: Vec<ComicBook>) -> impl IntoView {
         format!("{count} books")
     };
     let downloaded = comics.iter().filter(|c| c.downloaded).count();
-    let availability = if downloaded == count {
-        "Available offline".to_string()
-    } else if downloaded == 0 && comics.iter().all(|c| c.id.starts_with("drive-")) {
-        "On Google Drive".to_string()
-    } else {
-        format!("{downloaded} available offline")
-    };
+    let availability = availability_label(&comics);
     let cover_book = comics
         .iter()
         .find(|c| c.downloaded)
@@ -130,12 +147,6 @@ fn SeriesCard(series: String, comics: Vec<ComicBook>) -> impl IntoView {
     };
 
     let series_sv = StoredValue::new(series.clone());
-    let initials: String = series
-        .split_whitespace()
-        .take(2)
-        .filter_map(|word| word.chars().next())
-        .flat_map(char::to_uppercase)
-        .collect();
     let hue = series
         .bytes()
         .fold(0u32, |sum, b| sum.wrapping_mul(31).wrapping_add(b as u32))
@@ -164,8 +175,12 @@ fn SeriesCard(series: String, comics: Vec<ComicBook>) -> impl IntoView {
                 <span class="series-cover" style=format!("--cover-hue: {hue}")>
                     {move || match cover_uri() {
                         Some(uri) => view! { <img class="cover-img" src=uri alt="" loading="lazy" /> }.into_any(),
-                        None => view! { <span class="series-initials" aria-hidden="true">{initials.clone()}</span> }.into_any(),
+                        None => view! {
+                            <span></span>
+                            <span class="series-cover-title" aria-hidden="true">{series_sv.get_value()}</span>
+                        }.into_any(),
                     }}
+                    {(downloaded == 0).then(|| view! { <span class="cover-badge">"In Drive"</span> })}
                 </span>
                 <span class="series-card-info">
                     <span class="comic-title">{series_sv.get_value()}</span>
@@ -174,7 +189,6 @@ fn SeriesCard(series: String, comics: Vec<ComicBook>) -> impl IntoView {
                     <span class="series-reading-label">{progress.label()}</span>
                     <progress class="series-reading-progress" aria-label=format!("Reading progress for {series}") max=progress.total value=progress.completed></progress>
                 </span>
-                <span class="series-browse-arrow" aria-hidden="true">"→"</span>
             </button>
             <button class="icon-button series-more" on:click=on_contextmenu.clone()
                 aria-label=format!("Actions for {series}")>"⋯"</button>
@@ -186,6 +200,42 @@ fn SeriesCard(series: String, comics: Vec<ComicBook>) -> impl IntoView {
 mod tests {
     use super::*;
     use crate::types::ComicFormat;
+
+    #[test]
+    fn recent_sort_puts_latest_read_first_and_keeps_title_order_otherwise() {
+        let book = |series: &str, updated_at| {
+            let mut b = ComicBook {
+                id: series.into(), path: String::new(), title: series.into(), series: series.into(),
+                format: ComicFormat::Cbz, page_count: None, downloaded: true, reading: Default::default(),
+            };
+            b.reading.updated_at = updated_at;
+            (series.to_string(), vec![b])
+        };
+        let mut groups = vec![book("A", 0), book("B", 5), book("C", 9), book("D", 0)];
+        sort_series(&mut groups, ShelfSort::Recent);
+        let names: Vec<_> = groups.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(names, ["C", "B", "A", "D"]);
+    }
+
+    #[test]
+    fn availability_names_both_places_for_mixed_titles() {
+        let book = |id: &str, downloaded| ComicBook {
+            id: id.into(),
+            path: String::new(),
+            title: id.into(),
+            series: "S".into(),
+            format: ComicFormat::Cbz,
+            page_count: None,
+            downloaded,
+            reading: Default::default(),
+        };
+        assert_eq!(availability_label(&[book("a", true)]), "On this device");
+        assert_eq!(availability_label(&[book("drive-a", false)]), "In Drive");
+        assert_eq!(
+            availability_label(&[book("a", true), book("drive-b", false), book("drive-c", false)]),
+            "1 on this device · 2 in Drive"
+        );
+    }
 
     #[test]
     fn chapter_search_keeps_the_whole_title_group_and_reading_order() {

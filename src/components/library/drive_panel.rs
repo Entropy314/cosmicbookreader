@@ -8,6 +8,7 @@ use crate::{invoke, state::AppContext};
 pub fn DrivePanel() -> impl IntoView {
     let ctx = use_context::<AppContext>().unwrap();
     let folder = RwSignal::new(ctx.drive_status.get_untracked().folder_id);
+    let drive_folders = RwSignal::new(Vec::<crate::types::DriveFolderChoice>::new());
     let pending = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let busy = move || pending.get() || ctx.drive_status.get().busy;
@@ -37,6 +38,26 @@ pub fn DrivePanel() -> impl IntoView {
             let _ = error.try_set(result.err());
             invoke::refresh_drive_status(ctx).await;
             let _ = pending.try_set(false);
+        });
+    };
+    let load_folders = move |_| {
+        pending.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match invoke::list_drive_folders().await {
+                Ok(choices) => {
+                    let selected = folder.get_untracked();
+                    if !choices.iter().any(|choice| choice.id == selected) {
+                        if let Some(first) = choices.first() {
+                            folder.set(first.id.clone());
+                        }
+                    }
+                    drive_folders.set(choices);
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            invoke::refresh_drive_status(ctx).await;
+            pending.set(false);
         });
     };
     let sync = move |_| {
@@ -78,10 +99,12 @@ pub fn DrivePanel() -> impl IntoView {
         });
     };
 
+    let needs_reconnect = move || ctx.drive_status.get().error.is_some_and(|e| e.contains("Reconnect"));
+
     view! {
-        <section class="drive-panel" id="drive-panel" aria-labelledby="drive-heading">
+        <section class="drive-panel" id="drive-panel" role="dialog" aria-labelledby="drive-heading">
             <div class="drive-heading-row">
-                <div><p class="eyebrow">"YOUR CONNECTED COLLECTION"</p><h2 id="drive-heading">"Google Drive"</h2></div>
+                <div><h2 id="drive-heading">"Google Drive"</h2></div>
                 <button class="icon-button" aria-label="Close Google Drive settings" on:click=move |_| ctx.drive_panel_open.set(false)>"×"</button>
             </div>
             <Show when=move || !configured.get()>
@@ -90,15 +113,17 @@ pub fn DrivePanel() -> impl IntoView {
             <Show when=move || connected.get()>
                 <div class="drive-collection-summary">
                     <div><strong>{move || ctx.drive_status.get().folder_name}</strong>
-                        <p>{move || if ctx.drive_status.get().sync_mode == DriveSyncMode::IndexOnly {
-                            "Books download as you read. Your catalog stays in sync."
-                        } else { "All books download for offline reading." }}</p>
                         <p class="drive-note">{move || ctx.drive_status.get().last_sync.map(|seconds| {
                             let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(seconds as f64 * 1000.0));
                             format!("Last synced {}", date.to_locale_string("default", &wasm_bindgen::JsValue::UNDEFINED).as_string().unwrap_or_default())
                         }).unwrap_or_else(|| "Ready for your first sync".into())}</p>
                     </div>
-                    <button class="btn-primary" disabled=busy on:click=sync>"Sync now"</button>
+                    // The backend's auth failures say "Reconnect": syncing again cannot fix those.
+                    {move || if needs_reconnect() {
+                        view! { <button class="btn-primary" disabled=move || busy() || folder.get().trim().is_empty() on:click=connect>"Reconnect"</button> }.into_any()
+                    } else {
+                        view! { <button class="btn-primary" disabled=busy on:click=sync>"Sync now"</button> }.into_any()
+                    }}
                 </div>
             </Show>
             <div class="drive-status" role="status" aria-live="polite">
@@ -123,18 +148,53 @@ pub fn DrivePanel() -> impl IntoView {
             <Show when=move || configured.get()>
                 <details class="drive-settings" open=move || !connected.get()>
                     <summary>{move || if connected.get() { "Sync settings & collection folder" } else { "Connect your collection" }}</summary>
-                    <div class="drive-folder-row">
-                        <label for="drive-folder">"Google Drive folder link"</label>
-                        <div class="drive-folder-controls">
-                            <input id="drive-folder" type="text" placeholder="Paste a Google Drive folder link"
-                                autocomplete="off" spellcheck="false" disabled=busy aria-describedby="drive-folder-help"
-                                prop:value=folder on:input=move |e| folder.set(event_target_value(&e)) />
-                            <button class="btn-primary" disabled=move || busy() || folder.get().trim().is_empty() on:click=connect>
-                                {move || if connected.get() { "Connect this folder" } else { "Sign in with Google" }}
-                            </button>
+                    <Show when=move || ctx.drive_status.get().native_folder_picker>
+                        <div class="drive-folder-row">
+                            <label for="drive-folder-choice">"Google Drive collection folder"</label>
+                            <div class="drive-folder-controls">
+                                <button class="btn-secondary" disabled=busy on:click=load_folders>
+                                    {move || if drive_folders.with(Vec::is_empty) { "Choose from Google Drive" } else { "Choose another account or refresh folders" }}
+                                </button>
+                            </div>
+                            <Show when=move || !drive_folders.with(Vec::is_empty)>
+                                <div class="drive-folder-controls">
+                                    <select id="drive-folder-choice" disabled=busy prop:value=folder
+                                        on:change=move |event| folder.set(event_target_value(&event))>
+                                        <For each=move || drive_folders.get()
+                                            key=|choice| choice.id.clone()
+                                            children=move |choice| view! {
+                                                <option value=choice.id>{choice.path}</option>
+                                            } />
+                                    </select>
+                                    <button class="btn-primary" disabled=busy on:click=connect>"Use this folder"</button>
+                                </div>
+                            </Show>
+                            <p class="drive-note">"Pick your Google account once, select the collection folder here, and the app keeps access refreshed through Google Play services. Subfolders are included."</p>
+                            <details>
+                                <summary>"Can't find a shared folder? Paste its link"</summary>
+                                <div class="drive-folder-controls">
+                                    <input type="text" placeholder="Paste a Google Drive folder link"
+                                        autocomplete="off" spellcheck="false" disabled=busy
+                                        prop:value=folder on:input=move |event| folder.set(event_target_value(&event)) />
+                                    <button class="btn-primary" disabled=move || busy() || folder.get().trim().is_empty() on:click=connect>"Use this folder"</button>
+                                </div>
+                            </details>
                         </div>
-                        <p class="drive-note" id="drive-folder-help">"In Google Drive, open your collection folder and copy its address. Sign-in opens in your browser. Subfolders are included."</p>
-                    </div>
+                    </Show>
+                    <Show when=move || !ctx.drive_status.get().native_folder_picker>
+                        <div class="drive-folder-row">
+                            <label for="drive-folder">"Google Drive folder link"</label>
+                            <div class="drive-folder-controls">
+                                <input id="drive-folder" type="text" placeholder="Paste a Google Drive folder link"
+                                    autocomplete="off" spellcheck="false" disabled=busy aria-describedby="drive-folder-help"
+                                    prop:value=folder on:input=move |e| folder.set(event_target_value(&e)) />
+                                <button class="btn-primary" disabled=move || busy() || folder.get().trim().is_empty() on:click=connect>
+                                    {move || if connected.get() { "Connect this folder" } else { "Sign in with Google" }}
+                                </button>
+                            </div>
+                            <p class="drive-note" id="drive-folder-help">"In Google Drive, open your collection folder and copy its address. Sign-in opens in your browser. Subfolders are included."</p>
+                        </div>
+                    </Show>
                     <div class="drive-mode-row">
                         <label for="drive-sync-mode">"When should books download?"</label>
                         <select id="drive-sync-mode" disabled=busy aria-describedby="drive-mode-help"

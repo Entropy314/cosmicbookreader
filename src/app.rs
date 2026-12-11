@@ -28,6 +28,14 @@ pub fn App() -> impl IntoView {
         on_cleanup(move || interval.clear());
     }
 
+    // Re-apply when the pick changes, and when the OS flips while following it.
+    Effect::new(move |_| crate::theme::apply(ctx.theme.get()));
+    crate::theme::watch_system(move || {
+        if ctx.theme.get_untracked() == crate::state::ThemePref::System {
+            crate::theme::apply(crate::state::ThemePref::System);
+        }
+    });
+
     view! {
         <Router>
             <Routes fallback=|| view! { <p class="not-found">"Page not found"</p> }>

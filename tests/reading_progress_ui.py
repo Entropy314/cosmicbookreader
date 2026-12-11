@@ -100,7 +100,7 @@ window.addEventListener('TrunkApplicationStarted',async()=>{
   check(action('Read next unread →').getAttribute('href')==='/read/drive-saga-2','Reset book not selected next');
   await mark('drive-saga-2','Mark completed');
   await mark('drive-saga-3','Mark unread · reset progress');
-  button('Available offline').click();await pause();
+  button('On this device').click();await pause();
   check(!action('Read next unread →'),'Offline filter offered a cloud-only chapter');
   button('Everything').click();await pause();
   failSave=true;action('Read next unread →').click();await pause(160);
