@@ -4,3 +4,6 @@
 /Cargo.lock
 client_secret_*.json
 /src-tauri/google-drive-client.json
+/src-tauri/gen/
+/graphify-out/
+.DS_Store
