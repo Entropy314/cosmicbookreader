@@ -138,6 +138,10 @@ pub async fn get_drive_status() -> Result<DriveStatus, String> {
     call("get_drive_status", &()).await
 }
 
+pub async fn list_drive_folders() -> Result<Vec<crate::types::DriveFolderChoice>, String> {
+    call("list_drive_folders", &()).await
+}
+
 pub async fn connect_drive(folder: &str) -> Result<(), String> {
     #[derive(Serialize)]
     struct Args<'a> { folder: &'a str }

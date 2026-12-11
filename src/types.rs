@@ -11,6 +11,7 @@ pub enum DriveSyncMode {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DriveStatus {
     pub configured: bool,
+    pub native_folder_picker: bool,
     pub connected: bool,
     pub folder_id: String,
     pub folder_name: String,
@@ -24,6 +25,13 @@ pub struct DriveStatus {
     pub total: usize,
     pub revision: u64,
     pub downloading_comic_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct DriveFolderChoice {
+    pub id: String,
+    pub name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -12,8 +12,13 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(drive::android_plugin());
+    builder
         .setup(|app| {
             let cache_dir = app
                 .path()
@@ -39,6 +44,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             drive::get_drive_status,
+            drive::list_drive_folders,
             drive::connect_drive,
             drive::sync_drive,
             drive::cancel_drive_operation,

@@ -22,7 +22,10 @@ serde_json = "1"
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
+percent-encoding = "2"
 
 # Archive / comic formats
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -31,7 +34,8 @@ sevenz-rust = { version = "0.6", default-features = false }
 # Image processing
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
-# PDF rendering
+# PDF rendering. Loaded dynamically at runtime from a libpdfium shipped next to
+# the app (desktop) or embedded in the app bundle (iOS) - see formats/pdf.rs.
 pdfium-render = { version = "0.8", features = ["sync"] }
 
 # Async runtime
@@ -54,6 +58,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde_json = "1"
 sha2 = "0.10"
 rand = "0.8"
-open = "5"
 tempfile = "3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

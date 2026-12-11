@@ -11,13 +11,24 @@ use crate::types::{ComicBook, ComicFormat, make_comic_id};
 
 #[tauri::command]
 pub async fn pick_directory(app: AppHandle) -> Result<Option<String>, String> {
-    let folder = tokio::task::spawn_blocking(move || {
-        app.dialog().file().blocking_pick_folder()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    // Mobile apps are sandboxed and do not use the desktop "point at a folder"
+    // model, so directory-based library scanning is desktop-only. The native
+    // document picker in pick_files covers loading books on mobile.
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        return Ok(None);
+    }
+    #[cfg(desktop)]
+    {
+        let folder = tokio::task::spawn_blocking(move || {
+            app.dialog().file().blocking_pick_folder()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
 
-    Ok(folder.map(|f| f.to_string()))
+        Ok(folder.map(|f| f.to_string()))
+    }
 }
 
 #[tauri::command]
@@ -148,17 +159,45 @@ pub async fn pick_files(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ComicBook>, String> {
-    let picked = tokio::task::spawn_blocking(move || {
+    // Desktop has a blocking multi-file dialog; mobile uses the plugin's async
+    // native document picker instead. Keep the callback alive through a oneshot
+    // channel and normalize its optional result into the same path collection.
+    #[cfg(desktop)]
+    let file_paths = tokio::task::spawn_blocking(move || {
         app.dialog().file().blocking_pick_files()
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .unwrap_or_default();
+    #[cfg(mobile)]
+    let file_paths = {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .file()
+            .add_filter("Comic books", &["cbz", "zip", "cb7", "7z", "cbr", "rar", "pdf"])
+            .pick_files(move |p| {
+                let _ = tx.send(p);
+            });
+        rx.await.ok().flatten().unwrap_or_default()
+    };
 
-    let file_paths = picked.unwrap_or_default();
+    #[cfg(mobile)]
+    let file_paths = tokio::task::spawn_blocking(move || {
+        file_paths
+            .into_iter()
+            .map(|file| persist_mobile_import(&app, file))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     let mut comics = Vec::new();
 
     for fp in file_paths {
+        #[cfg(desktop)]
         let path_string = fp.to_string();
+        #[cfg(mobile)]
+        let path_string = fp.to_string_lossy().into_owned();
         let path = std::path::Path::new(&path_string);
         if let Ok(comic) = make_comic_book(path) {
             comics.push(comic);
@@ -174,6 +213,143 @@ pub async fn pick_files(
 
     persist(&state).await;
     snapshot(&state).await
+}
+
+/// Copy a sandboxed mobile picker result into app-owned storage.
+///
+/// Android document providers return `content://` URLs and iOS may return a
+/// security-scoped `file://` URL. Tauri's filesystem bridge opens both without
+/// reading the whole comic into memory; after the streamed copy, every archive
+/// reader can use its normal `std::fs` implementation against a stable path.
+#[cfg(mobile)]
+fn persist_mobile_import(
+    app: &AppHandle,
+    source_path: tauri_plugin_dialog::FilePath,
+) -> Result<PathBuf, String> {
+    use std::borrow::Cow;
+    use std::io::Read as _;
+
+    use percent_encoding::percent_decode_str;
+    use tauri::Manager as _;
+    use tauri_plugin_fs::{FsExt as _, OpenOptions};
+
+    let source_id = source_path.to_string();
+    let source_name = match &source_path {
+        tauri_plugin_dialog::FilePath::Path(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy()),
+        tauri_plugin_dialog::FilePath::Url(url) => url
+            .path_segments()
+            .and_then(|segments| segments.last())
+            .map(|name| percent_decode_str(name).decode_utf8_lossy()),
+    }
+    .and_then(|name| {
+        Path::new(name.as_ref())
+            .file_name()
+            .map(|part| Cow::Owned(part.to_string_lossy().into_owned()))
+    });
+
+    let safe_name = source_name
+        .as_deref()
+        .map(sanitize_import_name)
+        .filter(|name| !name.is_empty());
+    let source_extension = safe_name
+        .as_deref()
+        .and_then(|name| Path::new(name).extension())
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| ComicFormat::from_extension(ext) != ComicFormat::Unknown);
+
+    let import_id = &blake3::hash(source_id.as_bytes()).to_hex()[..16];
+    let import_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("imports")
+        .join(import_id);
+    std::fs::create_dir_all(&import_dir).map_err(|e| e.to_string())?;
+    let temporary = import_dir.join(".importing");
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let scoped_path = source_path.clone();
+    let copy_result = (|| -> Result<(), String> {
+        let mut source = app
+            .fs()
+            .open(source_path, options)
+            .map_err(|e| format!("Could not open the selected comic: {e}"))?;
+        let mut destination = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
+        std::io::copy(&mut source, &mut destination)
+            .map_err(|e| format!("Could not import the selected comic: {e}"))?;
+        destination.sync_all().map_err(|e| e.to_string())
+    })();
+
+    #[cfg(target_os = "ios")]
+    let _ = app
+        .fs()
+        .stop_accessing_security_scoped_resource(scoped_path);
+    #[cfg(target_os = "android")]
+    let _ = scoped_path;
+
+    if let Err(error) = copy_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    let extension = match source_extension {
+        Some(extension) => extension,
+        None => {
+            let mut header = [0u8; 8];
+            let count = std::fs::File::open(&temporary)
+                .and_then(|mut file| file.read(&mut header))
+                .map_err(|e| e.to_string())?;
+            detect_comic_extension(&header[..count]).ok_or_else(|| {
+                let _ = std::fs::remove_file(&temporary);
+                "The selected file is not a supported comic archive or PDF.".to_string()
+            })?
+            .to_string()
+        }
+    };
+
+    let file_name = safe_name
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ComicFormat::from_extension(ext) != ComicFormat::Unknown)
+        })
+        .unwrap_or_else(|| format!("Imported.{extension}"));
+    let destination = import_dir.join(file_name);
+    std::fs::rename(&temporary, &destination).map_err(|e| e.to_string())?;
+    Ok(destination)
+}
+
+#[cfg(mobile)]
+fn sanitize_import_name(name: &str) -> String {
+    name.chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\'))
+        .take(180)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[cfg(mobile)]
+fn detect_comic_extension(header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(b"%PDF-") {
+        Some("pdf")
+    } else if header.starts_with(b"Rar!\x1a\x07") {
+        Some("cbr")
+    } else if header.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        Some("cb7")
+    } else if header.starts_with(b"PK\x03\x04")
+        || header.starts_with(b"PK\x05\x06")
+        || header.starts_with(b"PK\x07\x08")
+    {
+        Some("cbz")
+    } else {
+        None
+    }
 }
 
 /// Order by series, then chapter/issue number across different filename styles.

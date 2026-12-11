@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use reqwest::{Response, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 use super::auth::Session;
@@ -26,6 +26,13 @@ pub struct DriveFile {
     /// Ancestor names collected during listing, from the selected root down.
     #[serde(skip)]
     pub folder_path: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DriveFolderChoice {
+    pub id: String,
+    pub name: String,
+    pub path: String,
 }
 
 impl DriveFile {
@@ -120,8 +127,11 @@ async fn get(
         match response {
             Ok(response) if response.status().is_success() => return Ok(response),
             Ok(response) if (response.status() == StatusCode::TOO_MANY_REQUESTS || response.status().is_server_error()) && attempt < 3 => {},
+            Ok(response) if response.status() == StatusCode::UNAUTHORIZED && attempt < 3 => {
+                session.invalidate_token();
+            },
             Ok(response) => return Err(match response.status() {
-                StatusCode::UNAUTHORIZED => "Google authorization expired. Reconnect Drive.",
+                StatusCode::UNAUTHORIZED => "Google authorization expired. Choose your Drive account again.",
                 StatusCode::FORBIDDEN => "Google denied access. Check that the Drive API is enabled and your account can read and download this folder.",
                 StatusCode::NOT_FOUND => "This Drive folder or file is no longer available to your account.",
                 _ => "Google Drive could not complete the request. Try syncing again.",
@@ -153,6 +163,99 @@ pub async fn folder(session: &mut Session, id: &str) -> Result<DriveFile, String
         return Err("Choose an existing Google Drive folder.".into());
     }
     Ok(file)
+}
+
+#[cfg(target_os = "android")]
+async fn child_folders(session: &mut Session, parent: &str) -> Result<Vec<DriveFile>, String> {
+    let escaped = parent.replace('\\', "\\\\").replace('\'', "\\'");
+    let query = format!(
+        "'{escaped}' in parents and mimeType = '{FOLDER_MIME}' and trashed = false"
+    );
+    let fields = format!("nextPageToken,incompleteSearch,files({FIELDS})");
+    let mut page_token = String::new();
+    let mut pages = HashSet::new();
+    let mut folders = Vec::new();
+    loop {
+        let page: FileList = get(
+            session,
+            session.files_url.clone(),
+            &[
+                ("q", &query),
+                ("fields", &fields),
+                ("pageSize", "1000"),
+                ("pageToken", &page_token),
+                ("spaces", "drive"),
+                ("supportsAllDrives", "true"),
+                ("includeItemsFromAllDrives", "true"),
+            ],
+            false,
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|_| "Google returned an invalid folder listing.".to_string())?;
+        if page.incomplete_search {
+            return Err("Google returned an incomplete folder list. Try again.".into());
+        }
+        folders.extend(page.files);
+        let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) else {
+            break;
+        };
+        if !pages.insert(next.clone()) {
+            return Err("Google repeated a folder page. Try again.".into());
+        }
+        page_token = next;
+    }
+    folders.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(folders)
+}
+
+/// Return a compact, path-labelled folder list for the mobile chooser. The
+/// selected folder's descendants are still traversed by `list_comics()`.
+#[cfg(target_os = "android")]
+pub async fn folder_choices(session: &mut Session) -> Result<Vec<DriveFolderChoice>, String> {
+    let root = folder(session, "root").await?;
+    let root_name = if root.name.is_empty() {
+        "My Drive".to_string()
+    } else {
+        root.name.clone()
+    };
+    let mut choices = vec![DriveFolderChoice {
+        id: root.id.clone(),
+        name: root_name.clone(),
+        path: root_name.clone(),
+    }];
+    let mut pending = vec![(root.id, root_name)];
+    let mut visited = HashSet::new();
+    while let Some((parent, parent_path)) = pending.pop() {
+        if !visited.insert(parent.clone()) {
+            continue;
+        }
+        for child in child_folders(session, &parent).await? {
+            let path = format!("{parent_path} / {}", child.name);
+            choices.push(DriveFolderChoice {
+                id: child.id.clone(),
+                name: child.name.clone(),
+                path: path.clone(),
+            });
+            pending.push((child.id, path));
+            if choices.len() >= 5000 {
+                return Err("This Drive has too many folders to display. Paste the collection folder link instead.".into());
+            }
+        }
+    }
+    choices.sort_by(|left, right| {
+        left.path
+            .to_lowercase()
+            .cmp(&right.path.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(choices)
 }
 
 pub async fn list_comics(session: &mut Session, root: &str) -> Result<Vec<DriveFile>, String> {

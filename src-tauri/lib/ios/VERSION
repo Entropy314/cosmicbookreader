@@ -1,0 +1,12 @@
+MAJOR=158
+MINOR=0
+BUILD=8125
+PATCH=0
+
+DEVICE_ARCHIVE_SHA256=a9ab2295c65005d6fe81b11a172645160a5194ae55d1ffdf8444dd27124aad23
+SIMULATOR_ARCHIVE_SHA256=b2b5f0c918f661b9fe8de7dba3d3fee7d7df61db3247cfb0f3f910077af54f1b
+
+# The embedded dylibs have a patched @rpath install name, so their hashes
+# intentionally differ from the source archives above.
+DEVICE_DYLIB_SHA256=aa553ddfdaf8ee386e602942e4a6f229a8177c172bef3390d2e4339e9d6f2f5e
+SIMULATOR_DYLIB_SHA256=ca6a793b828bc432f6f1e77e2e7c32c0b61cc2e2c3fbc48b101d5acc075b3506

@@ -1,6 +1,10 @@
 # Cosmic Book Reader
 
-A desktop comic book reader. Tauri 2 backend, Leptos 0.7 (client-side) frontend.
+A desktop and mobile comic book reader. The application logic is Rust: Tauri 2
+runs the native backend and Leptos 0.7 compiles the client-side UI to WebAssembly.
+iOS and Android use their system WebViews instead of shipping a second browser
+engine, which keeps the platform shell small and avoids duplicating the Rust
+reader implementation.
 
 ## Formats
 
@@ -8,7 +12,7 @@ A desktop comic book reader. Tauri 2 backend, Leptos 0.7 (client-side) frontend.
 | --- | --- |
 | `.cbz` / `.zip` | Supported |
 | `.cb7` / `.7z` | Supported |
-| `.pdf` | Supported (PDFium ships with the app) |
+| `.pdf` | Supported on desktop, iPhone/iPad, iOS Simulator, and Android arm64 |
 | `.cbr` / `.rar` | Supported |
 
 ## Running
@@ -28,19 +32,82 @@ rustup target add wasm32-unknown-unknown
 cargo install trunk tauri-cli
 ```
 
+## Mobile builds
+
+The generated Xcode and Gradle projects live under `src-tauri/gen/`. Both
+platforms compile the same Rust archive reader, SQLite library, cache, and Tauri
+commands; only the thin OS integration layer is platform-specific.
+
+### iOS
+
+Install Xcode and the desired iOS Simulator runtime, then build an unsigned
+Apple-silicon simulator app:
+
+```sh
+NO_COLOR=true cargo tauri ios build --debug --target aarch64-sim --no-sign
+```
+
+The app is written to
+`src-tauri/gen/apple/build/arm64-sim/Cosmic Book Reader.app`. A signed device or
+App Store build additionally needs an Apple development team and signing
+configuration in Xcode. The deployment target is iOS 17 or newer because the
+official current PDFium iOS binaries target iOS 17.
+
+### Android
+
+Install JDK 21, Android SDK 37, and NDK 29, then expose their locations. These
+paths match the Homebrew/Android SDK layout used to verify this repository:
+
+```sh
+export JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+export NDK_HOME="$ANDROID_HOME/ndk/29.0.13846066"
+
+NO_COLOR=true cargo tauri android build --debug --target aarch64 --apk --split-per-abi --ci
+```
+
+The arm64 APK is written to
+`src-tauri/gen/android/app/build/outputs/apk/arm64/debug/app-arm64-debug.apk`.
+Use a release build and a private upload key before Play Store distribution.
+The current Android minimum is API 24.
+
+Release builds use thin LTO, one codegen unit, abort-on-panic, and stripped Rust
+symbols to reduce package size and runtime overhead. Debug APKs retain symbols
+and are intentionally much larger.
+
+### Current mobile scope
+
+- CBZ, CB7, and CBR parsing and the native SQLite library compile for both
+  platforms. CBR uses the vendored `unrar-ng-sys` patch under `vendor/` for
+  Android's Bionic libc.
+- Local mobile imports use the native document picker and stream selected books
+  into app-owned storage, including Android `content://` providers and iOS
+  security-scoped files. Folder scanning remains a desktop feature.
+- Android arm64 packages include their own PDFium native library. iOS packages
+  include a PDFium XCFramework with separate arm64 slices for physical devices
+  and Apple-silicon simulators.
+- Android Google Drive sign-in opens in the system browser and returns through
+  the same PKCE-protected loopback callback as desktop. Android refresh tokens
+  persist in the app's private, device-encrypted sandbox.
+
 ## PDF support
 
 PDF rendering uses PDFium, bundled at `src-tauri/lib/libpdfium.dylib` (from
 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases)) and
 shipped into the app bundle's resources. At runtime the loader looks beside the
 executable, in `lib/`, and in the macOS `Resources` directory before falling
-back to a system install.
+back to a system install. iOS builds embed
+`src-tauri/lib/ios/pdfium.xcframework`; Xcode selects and signs the physical
+device or simulator slice and the reader loads it from the app's `Frameworks`
+directory. Android arm64 builds package
+`src-tauri/lib/android-arm64/libpdfium.so` as an `arm64-v8a` native library,
+where Android's linker can load it by name.
 
-macOS arm64 (`libpdfium.dylib`) and Windows x64 (`pdfium.dll`) binaries are
-checked in. Building for another platform means dropping that platform's
-`libpdfium` into `src-tauri/lib/`. If it is missing, PDFs fail to open with
-an error naming the expected file and directory, and every other format
-keeps working.
+macOS arm64 (`libpdfium.dylib`), Windows x64 (`pdfium.dll`), iOS device and
+Simulator arm64, and Android arm64 binaries are checked in. Building for another platform
+means adding that platform's `libpdfium` and its platform bundle configuration.
+If it is missing, PDFs fail to open with an error naming the expected file and
+directory, and every other format keeps working.
 
 RAR support uses the UnRAR source, which permits decompression but forbids
 using it to recreate the RAR compression algorithm.
@@ -104,14 +171,17 @@ automatic sync toggle, and the sync mode selector are in the same panel.
 
 Users do not need a Google Cloud project, API key, or client JSON. Each
 installation stores its user's authorization in the operating system credential
-store. The app supports one connected Google account and collection folder per
-OS user at a time. Open **Sync settings & collection folder**, then use **Connect this folder** to sign into another account.
+store on desktop/iOS or the private app sandbox on Android. The app supports one
+connected Google account and collection folder per OS user at a time. Open
+**Sync settings & collection folder**, then use **Connect this folder** to sign
+into another account.
 
 ### Publisher setup (once for the distributed app)
 
-The app publisher supplies a single Google OAuth Desktop client when building
-the app. Each user signs into that client with their own account; the build
-contains no publisher or user access/refresh token.
+Desktop and iOS builds use the publisher's OAuth Desktop client. Android uses
+Google Identity Services' native authorization sheet and identifies the app by
+its package name and signing certificate. Every user still signs in with their
+own account; builds contain no user access or refresh token.
 
 1. Create a project in [Google Cloud Console](https://console.cloud.google.com/)
    and enable the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com).
@@ -119,10 +189,16 @@ contains no publisher or user access/refresh token.
    with the app's branding and **External** audience to support users outside
    your organization. Declare `https://www.googleapis.com/auth/drive.readonly`
    under Data Access. Add test users while developing.
-3. Create an OAuth client of type **Desktop app**, download its JSON, and save
+3. For desktop/iOS, create an OAuth client of type **Desktop app**, download its JSON, and save
    it as `src-tauri/google-drive-client.json` (ignored by Git). A Web application
    client or service account is not suitable for this desktop sign-in flow.
-4. Run `cargo tauri dev` to test or `cargo tauri build` to distribute the app.
+4. For Android, create an **Android** OAuth client in the same Cloud project:
+   use package name `com.entropy.cosmicbookreader` and the SHA-1 fingerprint of
+   the certificate that signs the APK. Add separate Android clients for a local
+   test key and the Google Play App Signing key when both are used. Android then
+   shows the native Google account/consent sheet and an in-app folder chooser;
+   it does not embed or use the Desktop client secret.
+5. Run `cargo tauri dev` to test or `cargo tauri build` to distribute the app.
    The build validates the client and embeds only its client ID and Desktop
    client secret into the native backend. Users need only the installed app.
 
@@ -145,12 +221,17 @@ user experience. Google's [restricted-scope verification guide](https://develope
 describes these requirements and when a security assessment applies. Google
 Cloud setup and approval cannot be completed by a local source-code change.
 
-The app uses PKCE and a loopback callback in the system browser, per Google's
+Desktop/iOS use PKCE and a loopback callback in the system browser, per Google's
 [installed-app OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app).
+Android uses Google's
+[AuthorizationClient](https://developer.android.com/identity/authorization),
+which returns cached short-lived access tokens without prompting again while
+the grant remains valid.
 Desktop clients are public clients: an embedded Desktop client secret cannot
 be treated as confidential. Each user's refresh token **is** confidential and
 is stored with the client identity in macOS Keychain, Windows Credential Manager,
-or Linux Secret Service, never in the frontend or library database. Drive
+Linux Secret Service, or Android's private app data directory, never in the
+frontend or library database. Drive
 requests go directly from the user's computer to Google. Linux builds need a
 running Secret Service and D-Bus development libraries (`libdbus-1-dev` on
 Debian/Ubuntu).

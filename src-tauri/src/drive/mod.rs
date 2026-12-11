@@ -2,6 +2,11 @@ mod api;
 mod auth;
 mod client;
 
+#[cfg(target_os = "android")]
+pub(crate) fn android_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    auth::android_plugin()
+}
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::{watch, Mutex, RwLock};
 
-use crate::state::AppState;
 use crate::series::{folder_hint, series_for};
+use crate::state::AppState;
 use crate::types::{ComicBook, ComicFormat};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +57,7 @@ impl Default for Config {
 #[derive(Clone, Default, Serialize)]
 pub struct DriveStatus {
     configured: bool,
+    native_folder_picker: bool,
     connected: bool,
     folder_id: String,
     folder_name: String,
@@ -70,6 +76,7 @@ pub struct DriveStatus {
 pub struct DriveService {
     pub downloads: PathBuf,
     config_path: PathBuf,
+    credentials_path: PathBuf,
     config: Mutex<Config>,
     status: RwLock<DriveStatus>,
     operation: Mutex<()>,
@@ -82,6 +89,7 @@ impl DriveService {
         let downloads = data_dir.join("downloads");
         std::fs::create_dir_all(&downloads)?;
         let config_path = data_dir.join("settings.json");
+        let credentials_path = data_dir.join("google-credentials.json");
         let (mut config, error) = match std::fs::read(&config_path) {
             Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
                 Ok(config) => (config, None),
@@ -95,13 +103,24 @@ impl DriveService {
         };
         // Tokens belong to a specific OAuth client. An update that changes the
         // publisher client requires a fresh sign-in, while keeping downloads.
-        let publisher = auth::publisher_client();
-        if publisher.as_ref().map(|c| c.client_id.as_str()) != Some(config.oauth_client_id.as_str())
-        {
+        #[cfg(target_os = "android")]
+        let (configured, connection_matches) =
+            (true, config.oauth_client_id == auth::CONNECTION_ID);
+        #[cfg(not(target_os = "android"))]
+        let (configured, connection_matches) = {
+            let publisher = auth::publisher_client();
+            (
+                publisher.is_some(),
+                publisher.as_ref().map(|client| client.client_id.as_str())
+                    == Some(config.oauth_client_id.as_str()),
+            )
+        };
+        if !connection_matches {
             config.connected = false;
         }
         let status = DriveStatus {
-            configured: publisher.is_some(),
+            configured,
+            native_folder_picker: cfg!(target_os = "android"),
             connected: config.connected,
             folder_id: config.folder_id.clone(),
             folder_name: config.folder_name.clone(),
@@ -114,6 +133,7 @@ impl DriveService {
         Ok(Self {
             downloads,
             config_path,
+            credentials_path,
             config: Mutex::new(config),
             status: RwLock::new(status),
             operation: Mutex::new(()),
@@ -211,8 +231,9 @@ fn comic_from_drive(file: &api::DriveFile, downloads: &Path) -> Result<ComicBook
 async fn prepare_sync(
     service: &DriveService,
     config: &mut Config,
+    app: &AppHandle,
 ) -> Result<Vec<ComicBook>, String> {
-    let mut session = auth::Session::new(service.client.clone(), auth::load().await?);
+    let mut session = auth::session(&service.client, &service.credentials_path, app).await?;
     prepare_with_session(service, config, &mut session).await
 }
 
@@ -284,7 +305,11 @@ async fn download_indexed_comic(
 
 /// Only opening a comic calls this function; catalog and cover requests must
 /// never download archives. Cached copies work even after disconnecting.
-pub async fn ensure_downloaded(state: &AppState, comic: ComicBook) -> Result<ComicBook, String> {
+pub async fn ensure_downloaded(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    comic: ComicBook,
+) -> Result<ComicBook, String> {
     if !is_drive_comic(&comic.id) {
         return Ok(comic);
     }
@@ -329,7 +354,8 @@ pub async fn ensure_downloaded(state: &AppState, comic: ComicBook) -> Result<Com
     }
     let prepared = tokio::select! {
         result = async {
-            let mut session = auth::Session::new(service.client.clone(), auth::load().await?);
+            let app = app.ok_or("Google Drive needs the running app to refresh authorization.")?;
+            let mut session = auth::session(&service.client, &service.credentials_path, app).await?;
             download_indexed_comic(service, &mut session, &comic).await
         } => result,
         _ = cancellation.changed() => Err("Download cancelled. Open the comic again to retry.".into()),
@@ -385,7 +411,7 @@ fn replace_drive_comics(
     library.extend(replacement);
 }
 
-async fn sync(state: &AppState) -> Result<(), String> {
+async fn sync(state: &AppState, app: &AppHandle) -> Result<(), String> {
     let service = &state.drive;
     let _guard = service
         .operation
@@ -399,7 +425,7 @@ async fn sync(state: &AppState) -> Result<(), String> {
     service.begin("Checking Drive folders…").await;
     // Cancellation can interrupt network work, but never a library commit.
     let prepared = tokio::select! {
-        result = prepare_sync(service, &mut config) => result,
+        result = prepare_sync(service, &mut config, app) => result,
         _ = cancellation.changed() => Err("Sync cancelled. Your existing library is still available.".into()),
     };
     let result = async {
@@ -444,7 +470,7 @@ pub fn start_background_sync(app: AppHandle) {
                 config.connected && config.auto_sync
             };
             if enabled {
-                let _ = sync(&state).await;
+                let _ = sync(&state, &app).await;
             }
         }
     });
@@ -456,9 +482,43 @@ pub async fn get_drive_status(state: State<'_, AppState>) -> Result<DriveStatus,
 }
 
 #[tauri::command]
-pub async fn connect_drive(folder: String, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn list_drive_folders(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<api::DriveFolderChoice>, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, state);
+        return Err("The built-in Drive folder chooser is currently available on Android.".into());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let service = &state.drive;
+        let _guard = service
+            .operation
+            .try_lock()
+            .map_err(|_| "A Drive operation is already running.".to_string())?;
+        service.begin("Opening your Google Drive folders…").await;
+        let result = async {
+            let mut session = auth::android_session(&service.client, &app, true).await?;
+            api::folder_choices(&mut session).await
+        }
+        .await;
+        service
+            .finish(&result.as_ref().map(|_| ()).map_err(Clone::clone))
+            .await;
+        result
+    }
+}
+
+#[tauri::command]
+pub async fn connect_drive(
+    folder: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let folder_id = api::folder_id(&folder)?;
-    let publisher_credentials = auth::connection_credentials()?;
     let service = &state.drive;
     {
         let _guard = service
@@ -466,22 +526,38 @@ pub async fn connect_drive(folder: String, state: State<'_, AppState>) -> Result
             .try_lock()
             .map_err(|_| "A Drive operation is already running.".to_string())?;
         let mut cancellation = service.cancel.subscribe();
-        service
-            .begin("Complete Google sign-in in your browser…")
-            .await;
+        service.begin(if cfg!(target_os = "android") {
+            "Connecting your selected Drive folder…"
+        } else {
+            "Complete Google sign-in in your browser…"
+        }).await;
         let result = async {
-            let (credentials, folder) = tokio::select! {
+            let (folder, connection_id) = tokio::select! {
                 result = async {
-                    let credentials = auth::authorize(&service.client, publisher_credentials).await?;
-                    let mut session = auth::Session::new(service.client.clone(), credentials.clone());
-                    let folder = api::folder(&mut session, &folder_id).await?;
-                    Ok::<_, String>((credentials, folder))
+                    #[cfg(target_os = "android")]
+                    {
+                        let mut session = auth::android_session(&service.client, &app, false).await?;
+                        let folder = api::folder(&mut session, &folder_id).await?;
+                        Ok::<_, String>((folder, auth::CONNECTION_ID.to_string()))
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let credentials = auth::authorize(
+                            &service.client,
+                            auth::connection_credentials()?,
+                            &app,
+                        ).await?;
+                        let mut session = auth::Session::new(service.client.clone(), credentials.clone());
+                        let folder = api::folder(&mut session, &folder_id).await?;
+                        let connection_id = credentials.client_id.clone();
+                        auth::save(&service.credentials_path, credentials).await?;
+                        Ok::<_, String>((folder, connection_id))
+                    }
                 } => result?,
                 _ = cancellation.changed() => return Err("Google sign-in cancelled.".into()),
             };
             let mut config = service.config.lock().await.clone();
-            config.oauth_client_id = credentials.client_id.clone();
-            auth::save(credentials).await?;
+            config.oauth_client_id = connection_id;
             config.connected = true;
             config.folder_id = folder_id;
             config.folder_name = folder.name;
@@ -491,12 +567,12 @@ pub async fn connect_drive(folder: String, state: State<'_, AppState>) -> Result
         service.finish(&result).await;
         result?;
     }
-    sync(&state).await
+    sync(&state, &app).await
 }
 
 #[tauri::command]
-pub async fn sync_drive(state: State<'_, AppState>) -> Result<(), String> {
-    sync(&state).await
+pub async fn sync_drive(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    sync(&state, &app).await
 }
 
 #[tauri::command]
@@ -542,7 +618,7 @@ pub async fn disconnect_drive(state: State<'_, AppState>) -> Result<(), String> 
         .map_err(|_| "Cancel the current Drive operation before disconnecting.".to_string())?;
     // Keep local downloads and reading progress. This forgets the local grant;
     // account-wide revocation is available in Google Account settings.
-    auth::forget().await?;
+    auth::forget(&service.credentials_path).await?;
     service.save_config(Config::default()).await?;
     let mut status = service.status.write().await;
     status.error = None;
@@ -660,9 +736,9 @@ mod tests {
         let state = AppState::new(cache, vec![downloaded.clone(), other.clone()], service);
         assert!(!state.drive.config.lock().await.connected);
         // Works offline after disconnect and without reading the credential store.
-        let reused = ensure_downloaded(&state, downloaded).await.unwrap();
+        let reused = ensure_downloaded(&state, None, downloaded).await.unwrap();
         assert!(reused.downloaded);
-        assert!(ensure_downloaded(&state, other)
+        assert!(ensure_downloaded(&state, None, other)
             .await
             .unwrap_err()
             .contains("Connect Google Drive"));

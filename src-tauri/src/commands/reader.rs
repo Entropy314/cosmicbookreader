@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::formats::open_archive;
 use crate::state::{ActiveReader, AppState};
@@ -9,6 +9,7 @@ use crate::types::{OpenComicResult, PageData, ReadingProgress, ReadingStatus, by
 #[tauri::command]
 pub async fn open_comic(
     comic_id: String,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<OpenComicResult, String> {
     let request = state.reader_request.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -20,7 +21,7 @@ pub async fn open_comic(
             .ok_or_else(|| format!("Comic '{}' not found in library", comic_id))?
     };
 
-    let mut comic = crate::drive::ensure_downloaded(&state, comic).await?;
+    let mut comic = crate::drive::ensure_downloaded(&state, Some(&app), comic).await?;
     let path = comic.path.clone();
     let id = comic_id.clone();
 
@@ -164,7 +165,17 @@ pub async fn set_reading_status(
 /// it behaves like any other desktop app.
 #[tauri::command]
 pub async fn toggle_fullscreen(window: tauri::Window) -> Result<bool, String> {
-    let wanted = !window.is_fullscreen().map_err(|e| e.to_string())?;
-    window.set_fullscreen(wanted).map_err(|e| e.to_string())?;
-    Ok(wanted)
+    // ponytail: mobile apps are always fullscreen and Tauri has no set_fullscreen
+    // there, so it's a no-op reporting the fixed state.
+    #[cfg(mobile)]
+    {
+        let _ = window;
+        return Ok(true);
+    }
+    #[cfg(desktop)]
+    {
+        let wanted = !window.is_fullscreen().map_err(|e| e.to_string())?;
+        window.set_fullscreen(wanted).map_err(|e| e.to_string())?;
+        Ok(wanted)
+    }
 }

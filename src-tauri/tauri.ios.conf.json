@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": [
+      "lib/LICENSE-pdfium.txt"
+    ]
+  }
+}

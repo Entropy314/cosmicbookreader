@@ -1,15 +1,84 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "android")]
+use std::io::Write;
+#[cfg(target_os = "android")]
+use std::os::unix::fs::PermissionsExt;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::{rngs::OsRng, RngCore};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tauri::AppHandle;
+use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[cfg(target_os = "android")]
+use tauri::plugin::{PluginHandle, TauriPlugin};
+#[cfg(target_os = "android")]
+use tauri::{Manager, Runtime};
+
 pub const SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+#[cfg(target_os = "android")]
+pub const CONNECTION_ID: &str = "android-google-identity-services";
+
+#[cfg(target_os = "android")]
+const ANDROID_PLUGIN_IDENTIFIER: &str = "com.entropy.cosmicbookreader";
+
+#[cfg(target_os = "android")]
+struct AndroidDriveAuthorization<R: Runtime>(PluginHandle<R>);
+
+#[cfg(target_os = "android")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidAuthorizeArgs {
+    select_account: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidAuthorizeResult {
+    access_token: String,
+}
+
+#[cfg(target_os = "android")]
+pub fn android_plugin<R: Runtime>() -> TauriPlugin<R> {
+    tauri::plugin::Builder::new("google-drive-authorization")
+        .setup(|app, api| {
+            let handle = api.register_android_plugin(
+                ANDROID_PLUGIN_IDENTIFIER,
+                "GoogleDriveAuthorizationPlugin",
+            )?;
+            app.manage(AndroidDriveAuthorization(handle));
+            Ok(())
+        })
+        .build()
+}
+
+#[cfg(target_os = "android")]
+async fn android_access_token(
+    app: &AppHandle,
+    select_account: bool,
+) -> Result<String, String> {
+    let authorization = app.state::<AndroidDriveAuthorization<tauri::Wry>>();
+    let result = authorization
+        .0
+        .run_mobile_plugin_async::<AndroidAuthorizeResult>(
+            "authorize",
+            AndroidAuthorizeArgs { select_account },
+        )
+        .await
+        .map_err(|error| format!("Google Drive authorization failed: {error}"))?;
+    if result.access_token.is_empty() {
+        return Err("Google did not provide Drive access. Try choosing your account again.".into());
+    }
+    Ok(result.access_token)
+}
 
 // Never send these fields over IPC or persist them in the library/config file.
 #[derive(Clone, Serialize, Deserialize)]
@@ -37,13 +106,30 @@ pub fn connection_credentials() -> Result<Credentials, String> {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new("com.entropy.cosmicbookreader", "google-drive")
         .map_err(|_| "Could not access the system credential store.".into())
 }
 
-pub async fn load() -> Result<Credentials, String> {
+pub async fn load(_path: &Path) -> Result<Credentials, String> {
     let publisher = connection_credentials()?;
+
+    #[cfg(target_os = "android")]
+    {
+        let path = _path.to_path_buf();
+        return tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(path)
+                .map_err(|_| "Reconnect Google Drive to continue syncing.".to_string())?;
+            let saved: Credentials = serde_json::from_slice(&bytes)
+                .map_err(|_| "Reconnect Google Drive.".to_string())?;
+            restore_credentials(publisher, saved)
+        })
+        .await
+        .map_err(|_| "Could not read Google credentials.".to_string())?;
+    }
+
+    #[cfg(not(target_os = "android"))]
     tokio::task::spawn_blocking(move || {
         let secret = entry()?.get_password().map_err(|_| {
             "Unlock your system credential store, or reconnect Google Drive.".to_string()
@@ -67,7 +153,41 @@ fn restore_credentials(
     Ok(publisher)
 }
 
-pub async fn save(credentials: Credentials) -> Result<(), String> {
+pub async fn save(_path: &Path, credentials: Credentials) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let path = _path.to_path_buf();
+        return tokio::task::spawn_blocking(move || {
+            let bytes = serde_json::to_vec(&credentials)
+                .map_err(|_| "Could not encode credentials.".to_string())?;
+            let parent = path
+                .parent()
+                .ok_or("Could not locate the app's private credential directory.")?;
+            std::fs::create_dir_all(parent)
+                .map_err(|_| "Could not create the private credential directory.".to_string())?;
+            let mut temporary = tempfile::NamedTempFile::new_in(parent)
+                .map_err(|_| "Could not save Google credentials.".to_string())?;
+            temporary
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| "Could not protect Google credentials.".to_string())?;
+            temporary
+                .write_all(&bytes)
+                .map_err(|_| "Could not save Google credentials.".to_string())?;
+            temporary
+                .as_file()
+                .sync_all()
+                .map_err(|_| "Could not save Google credentials.".to_string())?;
+            temporary
+                .persist(path)
+                .map_err(|_| "Could not save Google credentials.".to_string())?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| "Could not save Google credentials.".to_string())?;
+    }
+
+    #[cfg(not(target_os = "android"))]
     tokio::task::spawn_blocking(move || {
         let secret = serde_json::to_string(&credentials).map_err(|_| "Could not encode credentials.".to_string())?;
         entry()?.set_password(&secret)
@@ -75,7 +195,20 @@ pub async fn save(credentials: Credentials) -> Result<(), String> {
     }).await.map_err(|_| "Could not save Google credentials.".to_string())?
 }
 
-pub async fn forget() -> Result<(), String> {
+pub async fn forget(_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let path = _path.to_path_buf();
+        return tokio::task::spawn_blocking(move || match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Could not remove Google credentials.".to_string()),
+        })
+        .await
+        .map_err(|_| "Could not remove Google credentials.".to_string())?;
+    }
+
+    #[cfg(not(target_os = "android"))]
     tokio::task::spawn_blocking(|| match entry()?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => {
@@ -100,6 +233,8 @@ pub struct Session {
     credentials: Credentials,
     access_token: String,
     expires_at: Instant,
+    #[cfg(target_os = "android")]
+    app: Option<AppHandle>,
 }
 
 impl Session {
@@ -110,6 +245,26 @@ impl Session {
             access_token: String::new(),
             expires_at: Instant::now(),
             files_url: Url::parse("https://www.googleapis.com/drive/v3/files").unwrap(),
+            #[cfg(target_os = "android")]
+            app: None,
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn from_android_token(client: Client, app: AppHandle, access_token: String) -> Self {
+        Self {
+            client,
+            credentials: Credentials {
+                client_id: CONNECTION_ID.into(),
+                client_secret: String::new(),
+                refresh_token: String::new(),
+            },
+            access_token,
+            // Google access tokens normally last an hour. Refresh a little early;
+            // AuthorizationClient returns a cached token without prompting.
+            expires_at: Instant::now() + Duration::from_secs(45 * 60),
+            files_url: Url::parse("https://www.googleapis.com/drive/v3/files").unwrap(),
+            app: Some(app),
         }
     }
 
@@ -131,6 +286,12 @@ impl Session {
 
     pub async fn token(&mut self) -> Result<String, String> {
         if Instant::now() >= self.expires_at {
+            #[cfg(target_os = "android")]
+            if let Some(app) = self.app.as_ref() {
+                self.access_token = android_access_token(app, false).await?;
+                self.expires_at = Instant::now() + Duration::from_secs(45 * 60);
+                return Ok(self.access_token.clone());
+            }
             if self.credentials.refresh_token.is_empty() {
                 return Err("Connect Google Drive to start syncing.".into());
             }
@@ -155,6 +316,46 @@ impl Session {
         }
         Ok(self.access_token.clone())
     }
+
+    pub fn invalidate_token(&mut self) {
+        self.expires_at = Instant::now();
+    }
+}
+
+pub async fn session(
+    client: &Client,
+    credentials_path: &Path,
+    app: &AppHandle,
+) -> Result<Session, String> {
+    #[cfg(target_os = "android")]
+    {
+        let token = android_access_token(app, false).await?;
+        return Ok(Session::from_android_token(
+            client.clone(),
+            app.clone(),
+            token,
+        ));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(Session::new(client.clone(), load(credentials_path).await?))
+    }
+}
+
+#[cfg(target_os = "android")]
+pub async fn android_session(
+    client: &Client,
+    app: &AppHandle,
+    select_account: bool,
+) -> Result<Session, String> {
+    let token = android_access_token(app, select_account).await?;
+    Ok(Session::from_android_token(
+        client.clone(),
+        app.clone(),
+        token,
+    ))
 }
 
 async fn parse_token(response: reqwest::Response) -> Result<TokenResponse, String> {
@@ -206,6 +407,7 @@ fn callback_code(target: &str, expected_state: &str) -> Result<String, String> {
 pub async fn authorize(
     client: &Client,
     mut credentials: Credentials,
+    app: &AppHandle,
 ) -> Result<Credentials, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -229,9 +431,8 @@ pub async fn authorize(
         ("access_type", "offline"),
         ("prompt", "consent select_account"),
     ]);
-    tokio::task::spawn_blocking(move || open::that(url.as_str()))
-        .await
-        .map_err(|_| "Could not open your browser.".to_string())?
+    app.opener()
+        .open_url(url.as_str(), None::<&str>)
         .map_err(|_| "Could not open your browser for Google sign-in.".to_string())?;
 
     let code = tokio::time::timeout(Duration::from_secs(180), async {
